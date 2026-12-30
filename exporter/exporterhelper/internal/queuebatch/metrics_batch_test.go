@@ -5,6 +5,8 @@ package queuebatch // import "go.opentelemetry.io/collector/exporter/exporterhel
 
 import (
 	"context"
+	"fmt"
+	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -13,6 +15,7 @@ import (
 	"go.opentelemetry.io/collector/exporter/exporterhelper/internal/request"
 	"go.opentelemetry.io/collector/exporter/exporterhelper/internal/sizer"
 	"go.opentelemetry.io/collector/internal/testutil"
+	"go.opentelemetry.io/collector/pdata/pcommon"
 	"go.opentelemetry.io/collector/pdata/pmetric"
 	"go.opentelemetry.io/collector/pdata/testdata"
 )
@@ -768,4 +771,277 @@ func (m *mockMetricsSizer) ScopeMetricsSize(_ pmetric.ScopeMetrics) int {
 
 func (m *mockMetricsSizer) DeltaSize(size int) int {
 	return size
+}
+
+// dataPointLabels returns the "name" attribute of every data point across the given requests, in order.
+func dataPointLabels(reqs []request.Request) []string {
+	var out []string
+	label := func(attrs pcommon.Map) {
+		v, _ := attrs.Get("name")
+		out = append(out, v.AsString())
+	}
+	appendPoints := func(m pmetric.Metric) {
+		switch m.Type() {
+		case pmetric.MetricTypeGauge:
+			for l := 0; l < m.Gauge().DataPoints().Len(); l++ {
+				label(m.Gauge().DataPoints().At(l).Attributes())
+			}
+		case pmetric.MetricTypeSum:
+			for l := 0; l < m.Sum().DataPoints().Len(); l++ {
+				label(m.Sum().DataPoints().At(l).Attributes())
+			}
+		case pmetric.MetricTypeHistogram:
+			for l := 0; l < m.Histogram().DataPoints().Len(); l++ {
+				label(m.Histogram().DataPoints().At(l).Attributes())
+			}
+		case pmetric.MetricTypeExponentialHistogram:
+			for l := 0; l < m.ExponentialHistogram().DataPoints().Len(); l++ {
+				label(m.ExponentialHistogram().DataPoints().At(l).Attributes())
+			}
+		case pmetric.MetricTypeSummary:
+			for l := 0; l < m.Summary().DataPoints().Len(); l++ {
+				label(m.Summary().DataPoints().At(l).Attributes())
+			}
+		}
+	}
+	for _, r := range reqs {
+		rms := r.(*metricsRequest).md.ResourceMetrics()
+		for i := 0; i < rms.Len(); i++ {
+			sms := rms.At(i).ScopeMetrics()
+			for j := 0; j < sms.Len(); j++ {
+				ms := sms.At(j).Metrics()
+				for k := 0; k < ms.Len(); k++ {
+					appendPoints(ms.At(k))
+				}
+			}
+		}
+	}
+	return out
+}
+
+func addNamedGaugeDataPoint(m pmetric.Metric, label string) {
+	if m.Type() != pmetric.MetricTypeGauge {
+		m.SetEmptyGauge()
+	}
+	m.Gauge().DataPoints().AppendEmpty().Attributes().PutStr("name", label)
+}
+
+func newMetricsWithDataPointLabels(labels ...string) pmetric.Metrics {
+	md := pmetric.NewMetrics()
+	m := md.ResourceMetrics().AppendEmpty().ScopeMetrics().AppendEmpty().Metrics().AppendEmpty()
+	m.SetName("metric")
+	for _, l := range labels {
+		addNamedGaugeDataPoint(m, l)
+	}
+	return md
+}
+
+func TestMergeSplitMetricsDropsOnlyOversizedMetric(t *testing.T) {
+	oversized := strings.Repeat("x", 1000)
+	md := pmetric.NewMetrics()
+	sm := md.ResourceMetrics().AppendEmpty().ScopeMetrics().AppendEmpty()
+	big := sm.Metrics().AppendEmpty()
+	big.SetName(oversized)
+	big.SetEmptyGauge().DataPoints().AppendEmpty()
+	for _, name := range []string{"small-1", "small-2"} {
+		m := sm.Metrics().AppendEmpty()
+		m.SetName(name)
+		m.SetEmptyGauge().DataPoints().AppendEmpty()
+	}
+
+	res, err := newMetricsRequest(md).MergeSplit(context.Background(), 500, request.SizerTypeBytes, nil)
+	require.ErrorContains(t, err, "one datapoint size is greater than max size, dropping items: 1")
+	require.Len(t, res, 1)
+	assert.Equal(t, []string{"small-1", "small-2"}, metricNames(res))
+	for _, r := range res {
+		mr := r.(*metricsRequest)
+		assert.LessOrEqual(t, metricsMarshaler.MetricsSize(mr.md), 500)
+		assert.Equal(t, metricsMarshaler.MetricsSize(mr.md), mr.BytesSize(),
+			"the cached size must stay exact after dropping an oversized metric")
+	}
+}
+
+func metricNames(reqs []request.Request) []string {
+	var out []string
+	for _, r := range reqs {
+		md := r.(*metricsRequest).md
+		for i := 0; i < md.ResourceMetrics().Len(); i++ {
+			sm := md.ResourceMetrics().At(i).ScopeMetrics()
+			for j := 0; j < sm.Len(); j++ {
+				ms := sm.At(j).Metrics()
+				for k := 0; k < ms.Len(); k++ {
+					out = append(out, ms.At(k).Name())
+				}
+			}
+		}
+	}
+	return out
+}
+
+func TestMergeSplitMetricsDropsOnlyOversizedDataPoint(t *testing.T) {
+	oversized := strings.Repeat("x", 1000)
+	req := newMetricsRequest(newMetricsWithDataPointLabels(oversized, "a", "b", "c"))
+
+	res, err := req.MergeSplit(context.Background(), 150, request.SizerTypeBytes, nil)
+	require.ErrorContains(t, err, "one datapoint size is greater than max size, dropping items: 1")
+	assert.Equal(t, []string{"a", "b", "c"}, dataPointLabels(res),
+		"data points other than the oversized one must survive")
+
+	for _, r := range res {
+		mr := r.(*metricsRequest)
+		assert.LessOrEqual(t, metricsMarshaler.MetricsSize(mr.md), 150)
+		assert.Equal(t, metricsMarshaler.MetricsSize(mr.md), mr.BytesSize(),
+			"the cached size must stay exact after dropping data points")
+	}
+}
+
+func TestMergeSplitMetricsDropsOnlyOversizedAcrossResourcesScopesAndMetrics(t *testing.T) {
+	oversized := strings.Repeat("x", 1000)
+	md := pmetric.NewMetrics()
+	rm1 := md.ResourceMetrics().AppendEmpty()
+	sm1 := rm1.ScopeMetrics().AppendEmpty()
+	m1 := sm1.Metrics().AppendEmpty()
+	m1.SetName("oversized")
+	addNamedGaugeDataPoint(m1, oversized)
+	m2 := sm1.Metrics().AppendEmpty()
+	m2.SetName("second_metric")
+	addNamedGaugeDataPoint(m2, "second_metric")
+	m3 := rm1.ScopeMetrics().AppendEmpty().Metrics().AppendEmpty()
+	m3.SetName("second_scope")
+	addNamedGaugeDataPoint(m3, "second_scope")
+	m4 := md.ResourceMetrics().AppendEmpty().ScopeMetrics().AppendEmpty().Metrics().AppendEmpty()
+	m4.SetName("second_resource")
+	addNamedGaugeDataPoint(m4, "second_resource")
+	require.Equal(t, 4, md.DataPointCount(), "precondition: four data points")
+
+	res, err := newMetricsRequest(md).MergeSplit(context.Background(), 500, request.SizerTypeBytes, nil)
+	require.ErrorContains(t, err, "one datapoint size is greater than max size, dropping items: 1")
+	assert.ElementsMatch(t, []string{"second_metric", "second_scope", "second_resource"}, dataPointLabels(res),
+		"data points in the other metric, scope and resource must survive")
+}
+
+func TestMergeSplitMetricsOversizedResourceDropsItsDataPointsAndKeepsTrailingResource(t *testing.T) {
+	md := pmetric.NewMetrics()
+	bigRM := md.ResourceMetrics().AppendEmpty()
+	bigRM.Resource().Attributes().PutStr("big", strings.Repeat("x", 1000))
+	bigMetric := bigRM.ScopeMetrics().AppendEmpty().Metrics().AppendEmpty()
+	bigMetric.SetName("big")
+	addNamedGaugeDataPoint(bigMetric, "lost")
+	trailingRM := md.ResourceMetrics().AppendEmpty()
+	trailingMetric := trailingRM.ScopeMetrics().AppendEmpty().Metrics().AppendEmpty()
+	trailingMetric.SetName("trailing")
+	addNamedGaugeDataPoint(trailingMetric, "kept")
+
+	res, err := newMetricsRequest(md).MergeSplit(context.Background(), 500, request.SizerTypeBytes, nil)
+	require.ErrorContains(t, err, "one datapoint size is greater than max size, dropping items: 1")
+	assert.Equal(t, []string{"kept"}, dataPointLabels(res),
+		"the healthy trailing resource must survive")
+}
+
+func TestMergeSplitMetricsEmptyOversizedResourceDoesNotStopSplitting(t *testing.T) {
+	md := pmetric.NewMetrics()
+	empty := md.ResourceMetrics().AppendEmpty()
+	empty.Resource().Attributes().PutStr("big", strings.Repeat("B", 400))
+	empty.ScopeMetrics().AppendEmpty()
+	m := md.ResourceMetrics().AppendEmpty().ScopeMetrics().AppendEmpty().Metrics().AppendEmpty()
+	m.SetName("valid")
+	for i := range 12 {
+		addNamedGaugeDataPoint(m, fmt.Sprintf("%02d-%s", i, strings.Repeat("v", 30)))
+	}
+	req := newMetricsRequest(md).(*metricsRequest)
+	require.Equal(t, 12, req.md.DataPointCount(), "precondition: twelve data points that each fit")
+	require.Greater(t, req.BytesSize(), 100, "precondition: request starts oversized")
+
+	res, err := req.MergeSplit(context.Background(), 100, request.SizerTypeBytes, nil)
+	require.NoError(t, err, "no data point is oversized, so nothing should be reported")
+
+	survived := 0
+	for _, r := range res {
+		mr := r.(*metricsRequest)
+		survived += mr.md.DataPointCount()
+		assert.LessOrEqual(t, metricsMarshaler.MetricsSize(mr.md), 100, "no batch may exceed max size")
+		assert.Equal(t, metricsMarshaler.MetricsSize(mr.md), mr.BytesSize(),
+			"the cached size must stay exact after removing a data-point-less resource")
+	}
+	assert.Equal(t, 12, survived, "every data point must survive")
+}
+
+func TestMergeSplitMetricsStopsWhenNoProgressIsPossible(t *testing.T) {
+	// The resource attributes alone fill max size exactly, so no scope, metric or data
+	// point can be added to any batch. Splitting must stop instead of looping.
+	const maxSize = 300
+	md := pmetric.NewMetrics()
+	rm := md.ResourceMetrics().AppendEmpty()
+	for pad := 0; ; pad++ {
+		rm.Resource().Attributes().PutStr("pad", strings.Repeat("p", pad))
+		if metricsMarshaler.MetricsSize(md) == maxSize {
+			break
+		}
+	}
+	m := rm.ScopeMetrics().AppendEmpty().Metrics().AppendEmpty()
+	m.SetName("m")
+	addNamedGaugeDataPoint(m, "first")
+	addNamedGaugeDataPoint(m, "second")
+
+	res, err := newMetricsRequest(md).MergeSplit(context.Background(), maxSize, request.SizerTypeBytes, nil)
+	require.ErrorContains(t, err, "request size is greater than max size and cannot be split further, dropping items: 2")
+	assert.Empty(t, res, "data points that cannot fit any batch must not be returned")
+}
+
+func newMetricsOfTypeWithLabels(mt pmetric.MetricType, labels ...string) pmetric.Metrics {
+	md := pmetric.NewMetrics()
+	m := md.ResourceMetrics().AppendEmpty().ScopeMetrics().AppendEmpty().Metrics().AppendEmpty()
+	m.SetName("metric")
+	switch mt {
+	case pmetric.MetricTypeGauge:
+		m.SetEmptyGauge()
+	case pmetric.MetricTypeSum:
+		m.SetEmptySum()
+	case pmetric.MetricTypeHistogram:
+		m.SetEmptyHistogram()
+	case pmetric.MetricTypeExponentialHistogram:
+		m.SetEmptyExponentialHistogram()
+	case pmetric.MetricTypeSummary:
+		m.SetEmptySummary()
+	}
+	for _, l := range labels {
+		var attrs pcommon.Map
+		switch mt {
+		case pmetric.MetricTypeGauge:
+			attrs = m.Gauge().DataPoints().AppendEmpty().Attributes()
+		case pmetric.MetricTypeSum:
+			attrs = m.Sum().DataPoints().AppendEmpty().Attributes()
+		case pmetric.MetricTypeHistogram:
+			attrs = m.Histogram().DataPoints().AppendEmpty().Attributes()
+		case pmetric.MetricTypeExponentialHistogram:
+			attrs = m.ExponentialHistogram().DataPoints().AppendEmpty().Attributes()
+		case pmetric.MetricTypeSummary:
+			attrs = m.Summary().DataPoints().AppendEmpty().Attributes()
+		}
+		attrs.PutStr("name", l)
+	}
+	return md
+}
+
+func TestMergeSplitMetricsDropsOnlyOversizedDataPointAllTypes(t *testing.T) {
+	oversized := strings.Repeat("x", 1000)
+	for _, mt := range []pmetric.MetricType{
+		pmetric.MetricTypeGauge,
+		pmetric.MetricTypeSum,
+		pmetric.MetricTypeHistogram,
+		pmetric.MetricTypeExponentialHistogram,
+		pmetric.MetricTypeSummary,
+	} {
+		t.Run(mt.String(), func(t *testing.T) {
+			req := newMetricsRequest(newMetricsOfTypeWithLabels(mt, oversized, "a", "b", "c"))
+			res, err := req.MergeSplit(context.Background(), 200, request.SizerTypeBytes, nil)
+			require.ErrorContains(t, err, "one datapoint size is greater than max size, dropping items: 1")
+			assert.Equal(t, []string{"a", "b", "c"}, dataPointLabels(res))
+			for _, r := range res {
+				mr := r.(*metricsRequest)
+				assert.LessOrEqual(t, metricsMarshaler.MetricsSize(mr.md), 200)
+				assert.Equal(t, metricsMarshaler.MetricsSize(mr.md), mr.BytesSize())
+			}
+		})
+	}
 }

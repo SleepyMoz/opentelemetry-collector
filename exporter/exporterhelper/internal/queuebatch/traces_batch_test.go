@@ -606,3 +606,21 @@ func TestMergeSplitTracesStopsWhenNoProgressIsPossible(t *testing.T) {
 	require.ErrorContains(t, err, "request size is greater than max size and cannot be split further, dropping items: 2")
 	assert.Empty(t, res, "spans that cannot fit any batch must not be returned")
 }
+
+func TestMergeSplitTracesOversizedFirstScopeKeepsTrailingScopes(t *testing.T) {
+	// One resource with three scopes: the first span carries a 4 KiB attribute and
+	// cannot fit maxSize, while the two small spans behind it must still be emitted.
+	td := ptrace.NewTraces()
+	rs := td.ResourceSpans().AppendEmpty()
+	rs.ScopeSpans().AppendEmpty().Spans().AppendEmpty().Attributes().PutStr("big", strings.Repeat("x", 4096))
+	rs.ScopeSpans().AppendEmpty().Spans().AppendEmpty().SetName("small1")
+	rs.ScopeSpans().AppendEmpty().Spans().AppendEmpty().SetName("small2")
+
+	res, err := newTracesRequest(td).MergeSplit(context.Background(), 500, request.SizerTypeBytes, nil)
+	require.ErrorContains(t, err, "single span exceeds the max size limit, dropping items: 1")
+	assert.Equal(t, []string{"small1", "small2"}, spanNames(res))
+	for _, r := range res {
+		assert.LessOrEqual(t, tracesMarshaler.TracesSize(r.(*tracesRequest).td), 500)
+		assert.Equal(t, tracesMarshaler.TracesSize(r.(*tracesRequest).td), r.BytesSize())
+	}
+}

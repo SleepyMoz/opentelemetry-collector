@@ -50,17 +50,41 @@ func (req *metricsRequest) mergeTo(dst *metricsRequest, sz sizer.MetricsSizer, s
 }
 
 func (req *metricsRequest) split(maxSize int, sz sizer.MetricsSizer, szt request.SizerType) ([]request.Request, error) {
-	var res []request.Request
-	for req.size(sz, szt) > maxSize {
-		md, rmSize := extractMetrics(req.md, maxSize, sz)
-		if md.DataPointCount() == 0 {
-			return res, fmt.Errorf("one datapoint size is greater than max size, dropping items: %d", req.md.DataPointCount())
-		}
-		req.sizes.Update(szt, req.size(sz, szt)-rmSize)
-		res = append(res, newMetricsRequest(md))
+	if req.size(sz, szt) <= maxSize {
+		return []request.Request{req}, nil
 	}
-	res = append(res, req)
+	var res []request.Request
+	droppedItems := 0
+	for req.size(sz, szt) > maxSize {
+		dataPointsBefore := req.md.DataPointCount()
+		md, removedSize := extractMetrics(req.md, maxSize, sz)
+		if removedSize == 0 {
+			// Nothing left the source, so no progress is possible. Stop rather than loop.
+			return res, fmt.Errorf("request size is greater than max size and cannot be split further, dropping items: %d", droppedItems+req.md.DataPointCount())
+		}
+		req.sizes.Update(szt, req.size(sz, szt)-removedSize)
+		droppedItems += dataPointsBefore - req.md.DataPointCount() - md.DataPointCount()
+		if md.DataPointCount() > 0 {
+			res = append(res, newMetricsRequest(md))
+		}
+	}
+	// Splitting can leave nothing to export once oversized data points and data-point-less resources are gone.
+	if req.md.DataPointCount() > 0 {
+		res = append(res, req)
+	}
+	if droppedItems > 0 {
+		return res, fmt.Errorf("one datapoint size is greater than max size, dropping items: %d", droppedItems)
+	}
 	return res, nil
+}
+
+// containerBudget returns the capacity left for the children of a container once the
+// container header and the delta needed to append the container to its parent are paid for.
+func containerBudget(capacity, headerSize int, sz sizer.MetricsSizer) int {
+	if capacity <= 0 {
+		return capacity - headerSize
+	}
+	return capacity - (sz.DeltaSize(capacity) - capacity) - headerSize
 }
 
 // extractMetrics extracts metrics from srcMetrics until capacity is reached.
@@ -69,29 +93,33 @@ func extractMetrics(srcMetrics pmetric.Metrics, capacity int, sz sizer.MetricsSi
 	capacityLeft := capacity - sz.MetricsSize(destMetrics)
 	removedSize := 0
 	srcMetrics.ResourceMetrics().RemoveIf(func(srcRM pmetric.ResourceMetrics) bool {
-		// If the no more capacity left just return.
+		// If there is no capacity left, stop scanning.
 		if capacityLeft == 0 {
 			return false
 		}
-		rawRlSize := sz.ResourceMetricsSize(srcRM)
-		rlSize := sz.DeltaSize(rawRlSize)
-		if rlSize > capacityLeft {
-			extSrcRM, extRmSize := extractResourceMetrics(srcRM, capacityLeft, sz)
+		rawRmSize := sz.ResourceMetricsSize(srcRM)
+		rmSize := sz.DeltaSize(rawRmSize)
+		if rmSize > capacityLeft {
+			extSrcRM := extractResourceMetrics(srcRM, capacityLeft, capacity, sz)
 			// This cannot make it to exactly 0 for the bytes,
 			// force it to be 0 since that is the stopping condition.
 			capacityLeft = 0
-			removedSize += extRmSize
-			// There represents the delta between the delta sizes.
-			removedSize += rlSize - rawRlSize - (sz.DeltaSize(rawRlSize-extRmSize) - (rawRlSize - extRmSize))
 			// It is possible that for the bytes scenario, the extracted field contains no scope metrics.
 			// Do not add it to the destination if that is the case.
 			if extSrcRM.ScopeMetrics().Len() > 0 {
 				extSrcRM.MoveTo(destMetrics.ResourceMetrics().AppendEmpty())
 			}
-			return extSrcRM.ScopeMetrics().Len() != 0
+			if srcRM.ScopeMetrics().Len() == 0 {
+				// Nothing is left in the source resource, so all of it is removed.
+				removedSize += rmSize
+				return true
+			}
+			// The source resource shrinks to the delta size of what is left in it.
+			removedSize += rmSize - sz.DeltaSize(sz.ResourceMetricsSize(srcRM))
+			return false
 		}
-		capacityLeft -= rlSize
-		removedSize += rlSize
+		capacityLeft -= rmSize
+		removedSize += rmSize
 		srcRM.MoveTo(destMetrics.ResourceMetrics().AppendEmpty())
 		return true
 	})
@@ -99,106 +127,100 @@ func extractMetrics(srcMetrics pmetric.Metrics, capacity int, sz sizer.MetricsSi
 }
 
 // extractResourceMetrics extracts resource metrics and returns a new resource metrics with the specified number of data points.
-func extractResourceMetrics(srcRM pmetric.ResourceMetrics, capacity int, sz sizer.MetricsSizer) (pmetric.ResourceMetrics, int) {
+func extractResourceMetrics(srcRM pmetric.ResourceMetrics, capacity, maxSize int, sz sizer.MetricsSizer) pmetric.ResourceMetrics {
 	destRM := pmetric.NewResourceMetrics()
 	destRM.SetSchemaUrl(srcRM.SchemaUrl())
 	srcRM.Resource().CopyTo(destRM.Resource())
 	// Take into account that this can have max "capacity", so when added to the parent will need space for the extra delta size.
-	capacityLeft := capacity - (sz.DeltaSize(capacity) - capacity) - sz.ResourceMetricsSize(destRM)
-	removedSize := 0
+	capacityLeft := containerBudget(capacity, sz.ResourceMetricsSize(destRM), sz)
+	// Room for a scope in an otherwise empty batch, once this resource's header and attributes are paid for.
+	maxScopeSize := containerBudget(maxSize, sz.ResourceMetricsSize(destRM), sz)
 	srcRM.ScopeMetrics().RemoveIf(func(srcSM pmetric.ScopeMetrics) bool {
-		// If the no more capacity left just return.
+		// If there is no capacity left, stop scanning.
 		if capacityLeft == 0 {
 			return false
 		}
 		rawSmSize := sz.ScopeMetricsSize(srcSM)
 		smSize := sz.DeltaSize(rawSmSize)
 		if smSize > capacityLeft {
-			extSrcSM, extSmSize := extractScopeMetrics(srcSM, capacityLeft, sz)
+			extSrcSM := extractScopeMetrics(srcSM, capacityLeft, maxScopeSize, sz)
 			// This cannot make it to exactly 0 for the bytes,
 			// force it to be 0 since that is the stopping condition.
 			capacityLeft = 0
-			removedSize += extSmSize
-			// There represents the delta between the delta sizes.
-			removedSize += smSize - rawSmSize - (sz.DeltaSize(rawSmSize-extSmSize) - (rawSmSize - extSmSize))
-			// It is possible that for the bytes scenario, the extracted field contains no scope metrics.
+			// It is possible that for the bytes scenario, the extracted field contains no metrics.
 			// Do not add it to the destination if that is the case.
 			if extSrcSM.Metrics().Len() > 0 {
 				extSrcSM.MoveTo(destRM.ScopeMetrics().AppendEmpty())
 			}
-			return extSrcSM.Metrics().Len() != 0
+			if srcSM.Metrics().Len() == 0 {
+				// Nothing is left in the source scope, so all of it is removed.
+				return true
+			}
+			return false
 		}
 		capacityLeft -= smSize
-		removedSize += smSize
 		srcSM.MoveTo(destRM.ScopeMetrics().AppendEmpty())
 		return true
 	})
-	return destRM, removedSize
+	return destRM
 }
 
 // extractScopeMetrics extracts scope metrics and returns a new scope metrics with the specified number of data points.
-func extractScopeMetrics(srcSM pmetric.ScopeMetrics, capacity int, sz sizer.MetricsSizer) (pmetric.ScopeMetrics, int) {
+func extractScopeMetrics(srcSM pmetric.ScopeMetrics, capacity, maxScopeSize int, sz sizer.MetricsSizer) pmetric.ScopeMetrics {
 	destSM := pmetric.NewScopeMetrics()
 	destSM.SetSchemaUrl(srcSM.SchemaUrl())
 	srcSM.Scope().CopyTo(destSM.Scope())
 	// Take into account that this can have max "capacity", so when added to the parent will need space for the extra delta size.
-	capacityLeft := capacity - (sz.DeltaSize(capacity) - capacity) - sz.ScopeMetricsSize(destSM)
-	removedSize := 0
-	srcSM.Metrics().RemoveIf(func(srcSM pmetric.Metric) bool {
-		// If the no more capacity left just return.
+	capacityLeft := containerBudget(capacity, sz.ScopeMetricsSize(destSM), sz)
+	// Room for a metric in an otherwise empty batch, once the resource and scope headers and attributes are paid for.
+	maxMetricSize := containerBudget(maxScopeSize, sz.ScopeMetricsSize(destSM), sz)
+	srcSM.Metrics().RemoveIf(func(srcMetric pmetric.Metric) bool {
+		// If there is no capacity left, stop scanning.
 		if capacityLeft == 0 {
 			return false
 		}
-		rawRmSize := sz.MetricSize(srcSM)
+		rawRmSize := sz.MetricSize(srcMetric)
 		rmSize := sz.DeltaSize(rawRmSize)
 		if rmSize > capacityLeft {
-			extSrcDP, extRmSize := extractMetricDataPoints(srcSM, capacityLeft, sz)
+			extSrcMetric := extractMetricDataPoints(srcMetric, capacityLeft, maxMetricSize, sz)
 			// This cannot make it to exactly 0 for the bytes,
 			// force it to be 0 since that is the stopping condition.
 			capacityLeft = 0
-			removedSize += extRmSize
-			// There represents the delta between the delta sizes.
-			removedSize += rmSize - rawRmSize - (sz.DeltaSize(rawRmSize-extRmSize) - (rawRmSize - extRmSize))
 			// It is possible that for the bytes scenario, the extracted field contains no datapoints.
 			// Do not add it to the destination if that is the case.
-			if dataPointsLen(extSrcDP) > 0 {
-				extSrcDP.MoveTo(destSM.Metrics().AppendEmpty())
+			if dataPointsLen(extSrcMetric) > 0 {
+				extSrcMetric.MoveTo(destSM.Metrics().AppendEmpty())
 			}
-			return dataPointsLen(extSrcDP) != 0
+			// If nothing is left in the source metric it is removed.
+			return dataPointsLen(srcMetric) == 0
 		}
 		capacityLeft -= rmSize
-		removedSize += rmSize
-		srcSM.MoveTo(destSM.Metrics().AppendEmpty())
+		srcMetric.MoveTo(destSM.Metrics().AppendEmpty())
 		return true
 	})
-	return destSM, removedSize
+	return destSM
 }
 
-func extractMetricDataPoints(srcMetric pmetric.Metric, capacity int, sz sizer.MetricsSizer) (pmetric.Metric, int) {
+func extractMetricDataPoints(srcMetric pmetric.Metric, capacity, maxMetricSize int, sz sizer.MetricsSizer) pmetric.Metric {
 	destMetric := pmetric.NewMetric()
 	destMetric.SetName(srcMetric.Name())
 	destMetric.SetDescription(srcMetric.Description())
 	destMetric.SetUnit(srcMetric.Unit())
 	srcMetric.Metadata().CopyTo(destMetric.Metadata())
 
-	var removedSize int
 	switch srcMetric.Type() {
 	case pmetric.MetricTypeGauge:
-		removedSize = extractGaugeDataPoints(srcMetric.Gauge(), destMetric, capacity, sz)
+		extractGaugeDataPointsWithMax(srcMetric.Gauge(), destMetric, capacity, maxMetricSize, sz)
 	case pmetric.MetricTypeSum:
-		removedSize = extractSumDataPoints(srcMetric.Sum(), destMetric, capacity, sz)
-		destMetric.Sum().SetIsMonotonic(srcMetric.Sum().IsMonotonic())
-		destMetric.Sum().SetAggregationTemporality(srcMetric.Sum().AggregationTemporality())
+		extractSumDataPointsInternal(srcMetric.Sum(), destMetric, capacity, maxMetricSize, sz)
 	case pmetric.MetricTypeHistogram:
-		removedSize = extractHistogramDataPoints(srcMetric.Histogram(), destMetric, capacity, sz)
-		destMetric.Histogram().SetAggregationTemporality(srcMetric.Histogram().AggregationTemporality())
+		extractHistogramDataPointsInternal(srcMetric.Histogram(), destMetric, capacity, maxMetricSize, sz)
 	case pmetric.MetricTypeExponentialHistogram:
-		removedSize = extractExponentialHistogramDataPoints(srcMetric.ExponentialHistogram(), destMetric, capacity, sz)
-		destMetric.ExponentialHistogram().SetAggregationTemporality(srcMetric.ExponentialHistogram().AggregationTemporality())
+		extractExponentialHistogramDataPointsInternal(srcMetric.ExponentialHistogram(), destMetric, capacity, maxMetricSize, sz)
 	case pmetric.MetricTypeSummary:
-		removedSize = extractSummaryDataPoints(srcMetric.Summary(), destMetric, capacity, sz)
+		extractSummaryDataPointsInternal(srcMetric.Summary(), destMetric, capacity, maxMetricSize, sz)
 	}
-	return destMetric, removedSize
+	return destMetric
 }
 
 func dataPointsLen(m pmetric.Metric) int {
@@ -218,19 +240,28 @@ func dataPointsLen(m pmetric.Metric) int {
 }
 
 func extractGaugeDataPoints(srcGauge pmetric.Gauge, destMetric pmetric.Metric, capacity int, sz sizer.MetricsSizer) int {
+	return extractGaugeDataPointsWithMax(srcGauge, destMetric, capacity, capacity, sz)
+}
+
+func extractGaugeDataPointsWithMax(srcGauge pmetric.Gauge, destMetric pmetric.Metric, capacity, maxMetricSize int, sz sizer.MetricsSizer) int {
 	destGauge := destMetric.SetEmptyGauge()
 
 	// Take into account that this can have max "capacity", so when added to the parent will need space for the extra delta size.
-	capacityLeft := capacity - (sz.DeltaSize(capacity) - capacity) - sz.MetricSize(destMetric)
+	capacityLeft := containerBudget(capacity, sz.MetricSize(destMetric), sz)
+	maxDataPointSize := containerBudget(maxMetricSize, sz.MetricSize(destMetric), sz)
 	removedSize := 0
 
 	srcGauge.DataPoints().RemoveIf(func(srcDP pmetric.NumberDataPoint) bool {
-		// If the no more capacity left just return.
 		if capacityLeft == 0 {
 			return false
 		}
 
 		rdSize := sz.DeltaSize(sz.NumberDataPointSize(srcDP))
+		if rdSize > maxDataPointSize {
+			// It can never be exported and would block every data point behind it, so drop it.
+			removedSize += rdSize
+			return true
+		}
 		if rdSize > capacityLeft {
 			// This cannot make it to exactly 0 for the bytes,
 			// force it to be 0 since that is the stopping condition.
@@ -246,17 +277,28 @@ func extractGaugeDataPoints(srcGauge pmetric.Gauge, destMetric pmetric.Metric, c
 }
 
 func extractSumDataPoints(srcSum pmetric.Sum, destMetric pmetric.Metric, capacity int, sz sizer.MetricsSizer) int {
+	return extractSumDataPointsInternal(srcSum, destMetric, capacity, capacity, sz)
+}
+
+func extractSumDataPointsInternal(srcSum pmetric.Sum, destMetric pmetric.Metric, capacity, maxMetricSize int, sz sizer.MetricsSizer) int {
 	destSum := destMetric.SetEmptySum()
+	destSum.SetIsMonotonic(srcSum.IsMonotonic())
+	destSum.SetAggregationTemporality(srcSum.AggregationTemporality())
 	// Take into account that this can have max "capacity", so when added to the parent will need space for the extra delta size.
-	capacityLeft := capacity - (sz.DeltaSize(capacity) - capacity) - sz.MetricSize(destMetric)
+	capacityLeft := containerBudget(capacity, sz.MetricSize(destMetric), sz)
+	maxDataPointSize := containerBudget(maxMetricSize, sz.MetricSize(destMetric), sz)
 	removedSize := 0
 	srcSum.DataPoints().RemoveIf(func(srcDP pmetric.NumberDataPoint) bool {
-		// If the no more capacity left just return.
 		if capacityLeft == 0 {
 			return false
 		}
 
 		rdSize := sz.DeltaSize(sz.NumberDataPointSize(srcDP))
+		if rdSize > maxDataPointSize {
+			// It can never be exported and would block every data point behind it, so drop it.
+			removedSize += rdSize
+			return true
+		}
 		if rdSize > capacityLeft {
 			// This cannot make it to exactly 0 for the bytes,
 			// force it to be 0 since that is the stopping condition.
@@ -272,17 +314,27 @@ func extractSumDataPoints(srcSum pmetric.Sum, destMetric pmetric.Metric, capacit
 }
 
 func extractHistogramDataPoints(srcHistogram pmetric.Histogram, destMetric pmetric.Metric, capacity int, sz sizer.MetricsSizer) int {
+	return extractHistogramDataPointsInternal(srcHistogram, destMetric, capacity, capacity, sz)
+}
+
+func extractHistogramDataPointsInternal(srcHistogram pmetric.Histogram, destMetric pmetric.Metric, capacity, maxMetricSize int, sz sizer.MetricsSizer) int {
 	destHistogram := destMetric.SetEmptyHistogram()
+	destHistogram.SetAggregationTemporality(srcHistogram.AggregationTemporality())
 	// Take into account that this can have max "capacity", so when added to the parent will need space for the extra delta size.
-	capacityLeft := capacity - (sz.DeltaSize(capacity) - capacity) - sz.MetricSize(destMetric)
+	capacityLeft := containerBudget(capacity, sz.MetricSize(destMetric), sz)
+	maxDataPointSize := containerBudget(maxMetricSize, sz.MetricSize(destMetric), sz)
 	removedSize := 0
 	srcHistogram.DataPoints().RemoveIf(func(srcDP pmetric.HistogramDataPoint) bool {
-		// If the no more capacity left just return.
 		if capacityLeft == 0 {
 			return false
 		}
 
 		rdSize := sz.DeltaSize(sz.HistogramDataPointSize(srcDP))
+		if rdSize > maxDataPointSize {
+			// It can never be exported and would block every data point behind it, so drop it.
+			removedSize += rdSize
+			return true
+		}
 		if rdSize > capacityLeft {
 			// This cannot make it to exactly 0 for the bytes,
 			// force it to be 0 since that is the stopping condition.
@@ -298,17 +350,27 @@ func extractHistogramDataPoints(srcHistogram pmetric.Histogram, destMetric pmetr
 }
 
 func extractExponentialHistogramDataPoints(srcExponentialHistogram pmetric.ExponentialHistogram, destMetric pmetric.Metric, capacity int, sz sizer.MetricsSizer) int {
+	return extractExponentialHistogramDataPointsInternal(srcExponentialHistogram, destMetric, capacity, capacity, sz)
+}
+
+func extractExponentialHistogramDataPointsInternal(srcExponentialHistogram pmetric.ExponentialHistogram, destMetric pmetric.Metric, capacity, maxMetricSize int, sz sizer.MetricsSizer) int {
 	destExponentialHistogram := destMetric.SetEmptyExponentialHistogram()
+	destExponentialHistogram.SetAggregationTemporality(srcExponentialHistogram.AggregationTemporality())
 	// Take into account that this can have max "capacity", so when added to the parent will need space for the extra delta size.
-	capacityLeft := capacity - (sz.DeltaSize(capacity) - capacity) - sz.MetricSize(destMetric)
+	capacityLeft := containerBudget(capacity, sz.MetricSize(destMetric), sz)
+	maxDataPointSize := containerBudget(maxMetricSize, sz.MetricSize(destMetric), sz)
 	removedSize := 0
 	srcExponentialHistogram.DataPoints().RemoveIf(func(srcDP pmetric.ExponentialHistogramDataPoint) bool {
-		// If the no more capacity left just return.
 		if capacityLeft == 0 {
 			return false
 		}
 
 		rdSize := sz.DeltaSize(sz.ExponentialHistogramDataPointSize(srcDP))
+		if rdSize > maxDataPointSize {
+			// It can never be exported and would block every data point behind it, so drop it.
+			removedSize += rdSize
+			return true
+		}
 		if rdSize > capacityLeft {
 			// This cannot make it to exactly 0 for the bytes,
 			// force it to be 0 since that is the stopping condition.
@@ -324,17 +386,26 @@ func extractExponentialHistogramDataPoints(srcExponentialHistogram pmetric.Expon
 }
 
 func extractSummaryDataPoints(srcSummary pmetric.Summary, destMetric pmetric.Metric, capacity int, sz sizer.MetricsSizer) int {
+	return extractSummaryDataPointsInternal(srcSummary, destMetric, capacity, capacity, sz)
+}
+
+func extractSummaryDataPointsInternal(srcSummary pmetric.Summary, destMetric pmetric.Metric, capacity, maxMetricSize int, sz sizer.MetricsSizer) int {
 	destSummary := destMetric.SetEmptySummary()
 	// Take into account that this can have max "capacity", so when added to the parent will need space for the extra delta size.
-	capacityLeft := capacity - (sz.DeltaSize(capacity) - capacity) - sz.MetricSize(destMetric)
+	capacityLeft := containerBudget(capacity, sz.MetricSize(destMetric), sz)
+	maxDataPointSize := containerBudget(maxMetricSize, sz.MetricSize(destMetric), sz)
 	removedSize := 0
 	srcSummary.DataPoints().RemoveIf(func(srcDP pmetric.SummaryDataPoint) bool {
-		// If the no more capacity left just return.
 		if capacityLeft == 0 {
 			return false
 		}
 
 		rdSize := sz.DeltaSize(sz.SummaryDataPointSize(srcDP))
+		if rdSize > maxDataPointSize {
+			// It can never be exported and would block every data point behind it, so drop it.
+			removedSize += rdSize
+			return true
+		}
 		if rdSize > capacityLeft {
 			// This cannot make it to exactly 0 for the bytes,
 			// force it to be 0 since that is the stopping condition.

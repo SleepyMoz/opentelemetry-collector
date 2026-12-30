@@ -725,3 +725,33 @@ func TestMergeSplitProfilesDictionary(t *testing.T) {
 		})
 	}
 }
+
+func addMultiSampleProfile(ps pprofile.ProfilesSlice, label string, samples int) {
+	p := ps.AppendEmpty()
+	p.SetOriginalPayloadFormat(label)
+	for range samples {
+		p.Samples().AppendEmpty().Values().Append(1)
+	}
+}
+
+func TestMergeSplitProfilesCountSizerHonoursSampleBudget(t *testing.T) {
+	pd := newTestProfiles()
+	ps := pd.ResourceProfiles().AppendEmpty().ScopeProfiles().AppendEmpty().Profiles()
+	addMultiSampleProfile(ps, "p1", 2)
+	addMultiSampleProfile(ps, "p2", 2)
+
+	res, err := newProfilesRequest(pd).MergeSplit(context.Background(), 3, exporterhelper.RequestSizerTypeItems, nil)
+	require.NoError(t, err)
+	require.Equal(t, []string{"p1", "p2"}, profileLabels(res))
+	for _, r := range res {
+		pr := r.(*profilesRequest)
+		assert.LessOrEqual(t, pr.size(&sizer.ProfilesCountSizer{}), 3)
+	}
+
+	oversized := newTestProfiles()
+	ops := oversized.ResourceProfiles().AppendEmpty().ScopeProfiles().AppendEmpty().Profiles()
+	addMultiSampleProfile(ops, "too-big", 4)
+	res, err = newProfilesRequest(oversized).MergeSplit(context.Background(), 3, exporterhelper.RequestSizerTypeItems, nil)
+	require.ErrorContains(t, err, "dropping items: 4")
+	assert.Empty(t, res)
+}
